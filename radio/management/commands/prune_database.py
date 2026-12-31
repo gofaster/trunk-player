@@ -10,7 +10,7 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from radio.models import *
-from django.db import transaction,connections,connection
+from django.db import transaction,connection
 from django.db.models import Count
 
 db_name = connection.settings_dict['NAME']
@@ -33,7 +33,6 @@ class Command(BaseCommand):
         system_group = parser.add_mutually_exclusive_group()
         system_group.add_argument(
             '--sysname',
-            type=str,
             help='Only prune the system with this name (case-sensitive)',
         )
         system_group.add_argument(
@@ -82,14 +81,28 @@ def system_label(system):
 
 def print_affected_incidents(transmissions):
     ''' List incidents that would lose any of these transmissions '''
-    incidents = Incident.objects.filter(transmissions__in=transmissions)
-    incidents = incidents.annotate(prune_count=Count('transmissions', distinct=True)).order_by('name')
-    if not incidents:
+    affected = Incident.objects.filter(transmissions__in=transmissions)
+    affected = affected.annotate(prune_count=Count('transmissions')).order_by('name')
+    if not affected:
         return
+    # Needs its own query, the filter above also limits what Count sees
+    totals = dict(Incident.objects.filter(pk__in=[incident.pk for incident in affected])
+                  .annotate(total=Count('transmissions')).values_list('pk', 'total'))
     print('Affected incidents:')
-    for incident in incidents:
+    for incident in affected:
         print('#%s - %s: would lose %s of %s transmissions' % (
-            incident.pk, incident.name, incident.prune_count, incident.transmissions.count()))
+            incident.pk, incident.name, incident.prune_count, totals[incident.pk]))
+
+
+def vacuum_sqlite():
+    print ("Vacuuming database...")
+    before = os.stat(db_name).st_size
+    print ("Size before: %s bytes" % before)
+    connection.cursor().execute("VACUUM")
+    transaction.commit()
+    after = os.stat(db_name).st_size
+    print ("Size after: %s bytes" % after)
+    print ("Reclaimed: %s bytes" % (before - after))
 
 
 def purge_trans(options):
@@ -101,7 +114,8 @@ def purge_trans(options):
         days_default = True
 
     system = get_system(options)
-    print('System: %s' % system_label(system))
+    label = system_label(system)
+    print('System: %s' % label)
 
     cutoff = timezone.now() - timedelta(days=days_opt)
     t = Transmission.objects.filter(start_datetime__lt=cutoff)
@@ -115,19 +129,8 @@ def purge_trans(options):
         print('DRY RUN: nothing was deleted.')
         return
 
-    print('Pruning %s transmissions older than %s days from %s.' % (t.count(), days_opt, system_label(system)))
+    print('Pruning %s transmissions older than %s days from %s.' % (t.count(), days_opt, label))
     t.delete()
     print('Pruning complete')
     if 'sqlite' in db_engine:
-        def vacuum_db(using='default'):
-            cursor = connections[using].cursor()
-            cursor.execute("VACUUM")
-            transaction.commit()
-
-        print ("Vacuuming database...")
-        before = os.stat(db_name).st_size
-        print ("Size before: %s bytes" % before)
-        vacuum_db()
-        after = os.stat(db_name).st_size
-        print ("Size after: %s bytes" % after)
-        print ("Reclaimed: %s bytes" % (before - after))
+        vacuum_sqlite()

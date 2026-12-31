@@ -15,23 +15,26 @@ class PruneDatabaseTests(TestCase):
     """
     Each system has one 10 day old and one current transmission
     """
+    @classmethod
+    def setUpTestData(cls):
+        default = System.objects.get(pk=0)  # Added via a migration
+        fire = System.objects.create(pk=7, name='County Fire')
+        cls.old = {}
+        cls.recent = {}
+        for system in (default, fire):
+            tg = TalkGroup.objects.create(dec_id=100, alpha_tag='Test TG', system=system)
+            cls.old[system.pk] = cls.add_transmission(tg, days_old=10)
+            cls.recent[system.pk] = cls.add_transmission(tg, days_old=0)
+        cls.everything = {*cls.old.values(), *cls.recent.values()}
+
     def setUp(self):
         # SQLite can not VACUUM inside the transaction TestCase runs in
-        patcher = mock.patch('radio.management.commands.prune_database.db_engine', 'postgresql')
-        patcher.start()
+        patcher = mock.patch('radio.management.commands.prune_database.vacuum_sqlite')
+        self.vacuum = patcher.start()
         self.addCleanup(patcher.stop)
 
-        self.default = System.objects.get(pk=0)  # Added via a migration
-        self.fire = System.objects.create(pk=7, name='County Fire')
-        self.old = {}
-        self.recent = {}
-        for system in (self.default, self.fire):
-            tg = TalkGroup.objects.create(dec_id=100, alpha_tag='Test TG', system=system)
-            self.old[system.pk] = self.add_transmission(tg, days_old=10)
-            self.recent[system.pk] = self.add_transmission(tg, days_old=0)
-        self.everything = {*self.old.values(), *self.recent.values()}
-
-    def add_transmission(self, tg, days_old):
+    @staticmethod
+    def add_transmission(tg, days_old):
         # bulk_create skips the post_save signal, which needs a channel layer
         return Transmission.objects.bulk_create([Transmission(
             start_datetime=timezone.now() - timedelta(days=days_old),
@@ -132,6 +135,12 @@ class PruneDatabaseTests(TestCase):
         self.add_incident('Recent only', self.recent[7])
         self.assertNotIn('ncident', self.prune('--dry-run'))
 
-    def test_dry_run_does_not_vacuum(self):
-        with mock.patch('radio.management.commands.prune_database.db_engine', 'sqlite'):
-            self.assertNotIn('Vacuuming', self.prune('--dry-run'))
+    def test_vacuum_only_on_sqlite_prune(self):
+        engine = 'radio.management.commands.prune_database.db_engine'
+        with mock.patch(engine, 'postgresql'):
+            self.prune()
+        with mock.patch(engine, 'sqlite'):
+            self.prune('--dry-run')
+            self.vacuum.assert_not_called()
+            self.prune()
+        self.vacuum.assert_called_once_with()
